@@ -95,6 +95,31 @@ it('builds a signed message that matches the schema and the official samples', f
         ->and($header->getAttribute('dat_odesl'))->toBe('2026-07-01T09:02:18Z');
 });
 
+it('signs SignedInfo with rsa-sha256', function () {
+    $document = loadXml(signedReceipt(new SendOptions));
+    $signedInfo = $document->getElementsByTagNameNS(SoapNamespaces::DS, 'SignedInfo')->item(0);
+    $value = $document->getElementsByTagNameNS(SoapNamespaces::DS, 'SignatureValue')->item(0);
+
+    expect($signedInfo)->toBeInstanceOf(DOMElement::class)
+        ->and($value)->toBeInstanceOf(DOMElement::class);
+
+    if (! $signedInfo instanceof DOMElement || ! $value instanceof DOMElement) {
+        return;
+    }
+
+    $canonical = $signedInfo->C14N(true, false, null, ['soapenv', 'v4']);
+    $signature = base64_decode($value->textContent, true);
+
+    expect($canonical)->toBeString()
+        ->and($signature)->toBeString()
+        ->and(openssl_verify(
+            (string) $canonical,
+            (string) $signature,
+            playgroundCertificate()->certificatePem(),
+            OPENSSL_ALGO_SHA256,
+        ))->toBe(1);
+});
+
 it('includes the principal and the verification flag when they are set', function () {
     $document = loadXml(signedReceipt(new SendOptions(firstSend: false, verification: true), [
         'principalEic' => 'CZ683555118',

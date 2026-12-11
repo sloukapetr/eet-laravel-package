@@ -7,8 +7,6 @@ namespace SloukaPetr\Eet;
 use DOMDocument;
 use DOMElement;
 use DOMNode;
-use RobRichards\XMLSecLibs\XMLSecurityDSig;
-use RobRichards\XMLSecLibs\XMLSecurityKey;
 use SloukaPetr\Eet\Exceptions\CertificateExpired;
 use SloukaPetr\Eet\Exceptions\InvalidCertificate;
 use Throwable;
@@ -28,7 +26,7 @@ final class Signer
         $security = $document->createElementNS(SoapNamespaces::WSSE, 'wsse:Security');
         $header->appendChild($security);
 
-        $encodedCertificate = XMLSecurityDSig::get509XCert($certificate->certificatePem());
+        $encodedCertificate = $this->encodedCertificate($certificate->certificatePem());
 
         if ($encodedCertificate === '') {
             throw new InvalidCertificate('Receipt could not be signed.');
@@ -54,13 +52,26 @@ final class Signer
             throw new InvalidCertificate('Receipt could not be signed.');
         }
 
+        $ok = false;
+
         try {
-            $key = new XMLSecurityKey(XMLSecurityKey::RSA_SHA256, ['type' => 'private']);
-            $key->loadKey($certificate->privateKey());
-            $signed = $key->signData($this->canonical($signedInfo, ['soapenv', 'v4']));
+            $signed = '';
+            $ok = openssl_sign(
+                $this->canonical($signedInfo, ['soapenv', 'v4']),
+                $signed,
+                $certificate->privateKey(),
+                OPENSSL_ALGO_SHA256,
+            );
+            $this->drainOpensslErrors();
         } catch (CertificateExpired $exception) {
             throw $exception;
         } catch (Throwable) {
+            $this->drainOpensslErrors();
+
+            throw new InvalidCertificate('Receipt could not be signed.');
+        }
+
+        if (! $ok) {
             throw new InvalidCertificate('Receipt could not be signed.');
         }
 
@@ -144,6 +155,22 @@ final class Signer
         }
 
         return $canonical;
+    }
+
+    private function encodedCertificate(string $pem): string
+    {
+        if (preg_match('/-----BEGIN CERTIFICATE-----(.*)-----END CERTIFICATE-----/s', $pem, $match) !== 1) {
+            return '';
+        }
+
+        return preg_replace('/\s+/', '', $match[1]) ?? '';
+    }
+
+    private function drainOpensslErrors(): void
+    {
+        while (openssl_error_string() !== false) {
+            // OpenSSL error text stays in this method.
+        }
     }
 
     private function requiredElement(DOMDocument $document, string $namespace, string $localName): DOMElement

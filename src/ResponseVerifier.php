@@ -6,8 +6,7 @@ namespace SloukaPetr\Eet;
 
 use DOMDocument;
 use DOMElement;
-use RobRichards\XMLSecLibs\XMLSecurityDSig;
-use Throwable;
+use DOMNode;
 
 final class ResponseVerifier
 {
@@ -23,7 +22,7 @@ final class ResponseVerifier
             libxml_use_internal_errors($previous);
         }
 
-        if ($loaded !== true) {
+        if ($loaded !== true || $document->doctype !== null) {
             return false;
         }
 
@@ -38,34 +37,172 @@ final class ResponseVerifier
 
     private function signatureIsValid(DOMDocument $document, string $certificate): bool
     {
-        try {
-            $signature = new XMLSecurityDSig;
-            $node = $signature->locateSignature($document);
+        $signature = $this->onlyElement($document, SoapNamespaces::DS, 'Signature');
+        $signedInfo = $signature instanceof DOMElement
+            ? $this->onlyChild($signature, SoapNamespaces::DS, 'SignedInfo')
+            : null;
+        $signatureValue = $signature instanceof DOMElement
+            ? $this->onlyChild($signature, SoapNamespaces::DS, 'SignatureValue')
+            : null;
 
-            if (! $node instanceof DOMElement) {
-                return false;
-            }
-
-            $signature->idKeys[] = 'wsu:Id';
-            $signature->idNS = ['wsu' => SoapNamespaces::WSU];
-            $signature->canonicalizeSignedInfo();
-
-            if ($signature->validateReference() !== true) {
-                return false;
-            }
-
-            $key = $signature->locateKey();
-
-            if ($key === null) {
-                return false;
-            }
-
-            $key->loadKey($certificate, false, true);
-
-            return $signature->verify($key) === 1;
-        } catch (Throwable) {
+        if (! $signedInfo instanceof DOMElement || ! $signatureValue instanceof DOMElement) {
             return false;
         }
+
+        if (! $this->digestMatches($document, $signedInfo)) {
+            return false;
+        }
+
+        $canonical = $this->canonical($signedInfo);
+
+        if ($canonical === null) {
+            return false;
+        }
+
+        $rawSignature = base64_decode(preg_replace('/\s+/', '', $signatureValue->textContent) ?? '', true);
+
+        if (! is_string($rawSignature) || $rawSignature === '') {
+            return false;
+        }
+
+        $verified = openssl_verify($canonical, $rawSignature, $certificate, OPENSSL_ALGO_SHA256);
+
+        while (openssl_error_string() !== false) {
+            // OpenSSL error text stays in this method.
+        }
+
+        return $verified === 1;
+    }
+
+    private function digestMatches(DOMDocument $document, DOMElement $signedInfo): bool
+    {
+        $method = $this->onlyChild($signedInfo, SoapNamespaces::DS, 'SignatureMethod');
+        $reference = $this->onlyChild($signedInfo, SoapNamespaces::DS, 'Reference');
+
+        if (! $method instanceof DOMElement
+            || $method->getAttribute('Algorithm') !== SoapNamespaces::SIGNATURE_METHOD
+            || ! $reference instanceof DOMElement) {
+            return false;
+        }
+
+        $transforms = $this->onlyChild($reference, SoapNamespaces::DS, 'Transforms');
+        $transform = $transforms instanceof DOMElement
+            ? $this->onlyChild($transforms, SoapNamespaces::DS, 'Transform')
+            : null;
+        $digestMethod = $this->onlyChild($reference, SoapNamespaces::DS, 'DigestMethod');
+        $digestValue = $this->onlyChild($reference, SoapNamespaces::DS, 'DigestValue');
+        $target = $this->referencedElement($document, $reference->getAttribute('URI'));
+
+        if (! $transform instanceof DOMElement
+            || $transform->getAttribute('Algorithm') !== SoapNamespaces::EXC_C14N
+            || ! $digestMethod instanceof DOMElement
+            || $digestMethod->getAttribute('Algorithm') !== SoapNamespaces::DIGEST
+            || ! $digestValue instanceof DOMElement
+            || ! $target instanceof DOMElement) {
+            return false;
+        }
+
+        $canonical = $this->canonical($target, $transform);
+
+        if ($canonical === null) {
+            return false;
+        }
+
+        $expected = base64_decode(preg_replace('/\s+/', '', $digestValue->textContent) ?? '', true);
+        $actual = hash('sha256', $canonical, true);
+
+        return is_string($expected) && strlen($expected) === 32 && hash_equals($expected, $actual);
+    }
+
+    private function canonical(DOMElement $node, ?DOMElement $algorithm = null): ?string
+    {
+        $algorithm ??= $this->onlyChild($node, SoapNamespaces::DS, 'CanonicalizationMethod');
+
+        if (! $algorithm instanceof DOMElement || $algorithm->getAttribute('Algorithm') !== SoapNamespaces::EXC_C14N) {
+            return null;
+        }
+
+        $prefixes = $this->inclusivePrefixes($algorithm);
+        $canonical = $prefixes === null
+            ? $node->C14N(true, false)
+            : $node->C14N(true, false, null, $prefixes);
+
+        if (! is_string($canonical) || $canonical === '') {
+            return null;
+        }
+
+        return $canonical;
+    }
+
+    /**
+     * @return list<string>|null
+     */
+    private function inclusivePrefixes(DOMElement $algorithm): ?array
+    {
+        $namespaces = $this->onlyChild($algorithm, SoapNamespaces::EXC_C14N, 'InclusiveNamespaces');
+
+        if (! $namespaces instanceof DOMElement) {
+            return null;
+        }
+
+        $list = trim($namespaces->getAttribute('PrefixList'));
+
+        if ($list === '') {
+            return [];
+        }
+
+        $prefixes = preg_split('/\s+/', $list);
+
+        return $prefixes === false ? null : $prefixes;
+    }
+
+    private function referencedElement(DOMDocument $document, string $uri): ?DOMElement
+    {
+        if (! str_starts_with($uri, '#') || strlen($uri) < 2) {
+            return null;
+        }
+
+        $id = substr($uri, 1);
+
+        foreach ($document->getElementsByTagName('*') as $node) {
+            if ($node->getAttributeNS(SoapNamespaces::WSU, 'Id') === $id) {
+                return $node;
+            }
+        }
+
+        return null;
+    }
+
+    private function onlyElement(DOMDocument $document, string $namespace, string $localName): ?DOMElement
+    {
+        $nodes = $document->getElementsByTagNameNS($namespace, $localName);
+
+        if ($nodes->length !== 1) {
+            return null;
+        }
+
+        $node = $nodes->item(0);
+
+        return $node instanceof DOMElement ? $node : null;
+    }
+
+    private function onlyChild(DOMNode $parent, string $namespace, string $localName): ?DOMElement
+    {
+        $found = null;
+
+        foreach ($parent->childNodes as $child) {
+            if (! $child instanceof DOMElement || $child->namespaceURI !== $namespace || $child->localName !== $localName) {
+                continue;
+            }
+
+            if ($found instanceof DOMElement) {
+                return null;
+            }
+
+            $found = $child;
+        }
+
+        return $found;
     }
 
     private function embeddedCertificate(DOMDocument $document): ?string
